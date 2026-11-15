@@ -3007,6 +3007,70 @@ if _config_path.exists():
                 os.environ["HERMES_GATEWAY_BUSY_STEER_ACK_ENABLED"] = str(
                     _display_cfg["busy_steer_ack_enabled"]
                 )
+            # Busy-text debounce timing: the platform adapter reads the
+            # window / hard cap from env at construction, so bridge them from
+            # display: like the sibling busy_* keys — but validate first.
+            # The adapter's _float_env cannot tell a typo ("2,0"), a negative
+            # or an infinite window apart from intent, and an unbounded
+            # window would park a follow-up burst indefinitely. Invalid
+            # values are rejected with a warning and the key behaves exactly
+            # as if absent. The 60 s ceiling is a typo guard, not a tuning
+            # knob: a burst window is a typing pause (production uses
+            # 2.0 / 3.0), and anything past a minute is indistinguishable
+            # from an extra zero — without it, two huge finite values would
+            # merge a whole busy turn's follow-ups into one, unbounded.
+            _busy_timing_bridge_limit = 60.0
+            for _timing_key, _timing_env in (
+                ("busy_text_debounce_seconds", "HERMES_GATEWAY_BUSY_TEXT_DEBOUNCE_SECONDS"),
+                ("busy_text_hard_cap_seconds", "HERMES_GATEWAY_BUSY_TEXT_HARD_CAP_SECONDS"),
+            ):
+                if _timing_key not in _display_cfg:
+                    continue
+                _timing_raw = _display_cfg[_timing_key]
+                _timing_value = None
+                if isinstance(_timing_raw, (int, float)) and not isinstance(
+                    _timing_raw, bool
+                ):
+                    try:
+                        _timing_value = float(_timing_raw)
+                    except OverflowError:
+                        # A several-hundred-digit YAML int is a valid int
+                        # but has no float representation — reject it like
+                        # any other unusable value instead of crashing the
+                        # import (and with it, gateway startup).
+                        _timing_value = None
+                if (
+                    _timing_value is None
+                    or _timing_value != _timing_value
+                    or _timing_value in (float("inf"), float("-inf"))
+                    or _timing_value < 0
+                    or _timing_value > _busy_timing_bridge_limit
+                ):
+                    logging.getLogger(__name__).warning(
+                        "display.%s=%r is not a finite, non-negative number of "
+                        "seconds within the %.0fs bridge limit; ignoring it "
+                        "(a pre-existing env value, if any, or the adapter "
+                        "default applies)",
+                        _timing_key,
+                        _timing_raw,
+                        _busy_timing_bridge_limit,
+                    )
+                    continue
+                os.environ[_timing_env] = str(_timing_value)
+            # The hard cap always wins over the window in the adapter's
+            # delay math, so a window above the effective cap can never be
+            # reached. Warn instead of letting the config lie silently
+            # (the classic trap: window raised alone, cap left at 1.0).
+            _eff_window = _float_env("HERMES_GATEWAY_BUSY_TEXT_DEBOUNCE_SECONDS", 0.35)
+            _eff_cap = _float_env("HERMES_GATEWAY_BUSY_TEXT_HARD_CAP_SECONDS", 1.0)
+            if _eff_window > _eff_cap:
+                logging.getLogger(__name__).warning(
+                    "busy-text debounce window %.3fs exceeds hard cap %.3fs; "
+                    "follow-ups flush at the cap (keep display.busy_text_debounce_seconds "
+                    "<= display.busy_text_hard_cap_seconds)",
+                    _eff_window,
+                    _eff_cap,
+                )
         # Timezone: bridge config.yaml → HERMES_TIMEZONE env var.
         _tz_cfg = _cfg.get("timezone", "")
         if _tz_cfg and isinstance(_tz_cfg, str):
@@ -11955,6 +12019,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         messages can be delivered. Best-effort: individual send failures are
         logged and swallowed so they never block the shutdown sequence.
         """
+        # RHODIZ operator policy (Richard, 2026-11-13): shutdown/restart
+        # notifications are never sent to user channels — not to active
+        # sessions and not as a home-channel broadcast, on any platform
+        # (WhatsApp, iMessage/Photon, or any other). Return unconditionally.
+        # Production-line patch; formalization tracked in convergence #702.
+        return
         active = self._snapshot_running_agents()
         restart_source = self._restart_command_source if self._restart_requested else None
 
